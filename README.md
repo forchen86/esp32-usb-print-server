@@ -137,7 +137,7 @@ bash scripts/build.sh release    # 只出正式版
 bash scripts/build.sh debug      # 只出调试版
 ```
 
-产物：`firmware/release/` 与 `firmware/debug/`，各含 `merged.bin` / `firmware.bin` / `bootloader.bin` / `partitions.bin` / `SHA256SUMS.txt`。
+产物：`firmware/release/` 与 `firmware/debug/`，各含 `merged.bin`（整片镜像）、`firmware.bin`（只升级 app）与 `SHA256SUMS.txt`。构建过程也会在本地产出 `bootloader.bin` / `partitions.bin`，二者已包含在 `merged.bin` 内，无需单独下载。
 
 Windows 用户**请用 PowerShell 或 CMD 执行首次构建**，不要从 Git Bash/MSYS 里跑（Espressif 的 `idf_tools.py` 拒绝 MSYS 环境）。工具链装好之后 Git Bash 也能编译。
 

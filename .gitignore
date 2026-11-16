@@ -26,3 +26,7 @@ firmware/legacy-*/
 # ---- Python 缓存 ----
 __pycache__/
 *.pyc
+
+# ---- 排查用抓包样本（可能含用户名/主机名等个人信息，绝不入库）----
+firmware/capture_*.bin
+capture_*.bin
