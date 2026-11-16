@@ -223,6 +223,24 @@ esptool.py --chip esp32s3 --port COM7 --baud 460800 write-flash 0x10000 firmware
 
 为什么强调第 3 / 5 步：Windows 在「TCP/IP Device」模式下会去查询打印机的在线状态，而本机提供的查询服务很简化、答不上来，就可能被 Windows 标成「离线」。选 Generic Network Card 或关掉这个查询就绕开了。
 
+### 一键扫描并添加（Windows，脚本）
+
+不想手工填 IP？`scripts/discover_and_add_printer.ps1` 会自动扫网段、认出本固件、挑好已安装的 PCL6 驱动，然后建 RAW 9100 端口并添加打印机：
+
+```bat
+scripts\find_printer.bat                    :: 双击也行：扫整个网段 → 确认 → 自动添加
+scripts\find_printer.bat -Ip 192.168.10.43  :: 已知设备地址：跳过扫描，直接连接
+scripts\find_printer.bat -Subnet 192.168.1,10.0.0   :: 指定（多个）网段
+scripts\find_printer.bat -ShowCatalog       :: 查看内置的常见机型驱动目录
+scripts\find_printer.bat -DryRun            :: 只显示将要执行的操作，不改系统
+```
+
+扫描逻辑：默认遍历本机所有活动网段（每个 /24 的 1–254，不依赖任何写死的地址）；扫不到时会提示你**手动输入设备 IP**；即使自动扫到了多台，选择时也可以直接粘贴一个 IP。
+
+**权限**：添加打印机需要管理员权限，脚本**一启动就检查**——权限不足时会提示三选一：`[1] 以管理员身份重启`（推荐，自动带 UAC）、`[2] 仅扫描不添加`、`[3] 退出`。用 `-DryRun` 只读扫描则完全不需要管理员。
+
+脚本做的事：`9100 端口扫描` → `GET /api/status` 确认是本固件（不会误认别的打印机）→ 按识别到的型号匹配已装的 PCL6 驱动 → `Add-PrinterPort`（RAW/9100）+ `Add-Printer` → 关闭该端口的 SNMP 探测（避免误判离线）。添加系统打印机需要管理员权限，脚本会提示并自动提权。
+
 ### Windows：IPP 631（免驱）
 
 用页面「怎么在电脑上添加」里生成的两行命令，**先建端口再加打印机**（少了 `Add-PrinterPort` 会失败）：
