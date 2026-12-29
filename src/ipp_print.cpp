@@ -3,11 +3,13 @@
 #include "net_print.h"
 #include "printer_cfg.h"
 #include "printer_identity.h"
+#include "raster_conv.h"
 #include "sysmon.h"
 #include "usb_printer.h"
 #include "wifi_manager.h"
 
 #include <Arduino.h>
+#include <esp_heap_caps.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <lwip/sockets.h>
@@ -15,6 +17,7 @@
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
+#include <miniz.h>
 
 // ---------------------------------------------------------------------------
 // 打印机状态：全固件唯一口径（IPP 属性与 SNMP 代理都读它）
@@ -47,6 +50,8 @@ enum : uint16_t {
   IPP_OK_SUBSTITUTED         = 0x0001,
   IPP_ERR_BAD_REQUEST        = 0x0400,
   IPP_ERR_FORMAT             = 0x0405,
+  IPP_ERR_DOC_FORMAT         = 0x040A,   // client-error-document-format-not-supported
+  IPP_ERR_COMPRESSION        = 0x040F,   // client-error-compression-not-supported
   IPP_ERR_INTERNAL           = 0x0500,
   IPP_ERR_NOT_SUPPORTED      = 0x0501,
   IPP_ERR_DEVICE             = 0x0504,   // server-error-device-error：打印机没插好
@@ -160,6 +165,7 @@ SemaphoreHandle_t s_respMux = nullptr;
 portMUX_TYPE s_jobMux = portMUX_INITIALIZER_UNLOCKED;
 
 // ---- 连接上下文：HTTP 头 + IPP 属性 + 文档 framing ------------------------
+struct DocPipe;
 struct IppCtx {
   int      fd;
   uint8_t  buf[IPP_HDR_BUF];
@@ -179,6 +185,9 @@ struct IppCtx {
   uint32_t requestId = 0;
   char     jobName[64] = "job";
   char     docFormat[64] = "application/octet-stream";
+  char     compression[16] = "none";    // IPP compression 属性：none / deflate
+  bool     xcode = false;               // 本作业需板端 URF/PWG → PCL5 转码
+  struct DocPipe *pipe = nullptr;       // 作业运行期输入管道（解压/转码）
   char     sides[24] = "one-sided";     // 客户端请求的 sides（未发就是 one-sided）
   bool     sidesDuplexReq = false;      // 客户端是否明确要了双面
   bool     sidesPresent = false;        // 客户端是否显式带了 sides 属性
@@ -335,7 +344,156 @@ int bodyRead(IppCtx &c, uint8_t *dst, size_t max, bool wait) {
   }
 }
 
-// 逐字节读 IPP 属性区，直到 0x03。顺带抓 job-name / document-format。
+// ---- 文档输入管道 ---------------------------------------------------------
+// 直通：走原 bodyRead（非阻塞，零拷贝进 spool）；
+// compression=deflate：用 ESP-ROM 的 tinfl 做 zlib 流式解压（32KB 字典环放 PSRAM）；
+// xcode：URF/PWG Raster 经 RasterXcode 逐行转成 PCL5 光栅（只占一行缓冲）。
+struct DocPipe {
+  IppCtx *c = nullptr;
+  bool deflate = false;
+  bool xcode = false;
+  tinfl_decompressor dec;
+  bool decDone = false;
+  uint8_t *ring = nullptr;      // 32KB 字典环（tinfl 环绕写）
+  size_t ringPos = 0;
+  uint8_t inBuf[1024];          // 压缩字节暂存
+  size_t inPos = 0, inLen = 0;
+  bool rawEof = false;
+  RasterXcode *xc = nullptr;
+  bool xcodeErrLogged = false;
+};
+
+void docPipeClose(DocPipe *p) {
+  if (!p) return;
+  if (p->xc) delete p->xc;
+  if (p->ring) free(p->ring);
+  free(p);
+}
+
+// 阻塞读原始文档字节（已剥掉 HTTP/IPP 头）。>0 / 0 EOF / -2 错误。
+int docRawRead(DocPipe *p, uint8_t *dst, size_t max) {
+  for (;;) {
+    const int n = bodyRead(*p->c, dst, max, true);
+    if (n > 0) return n;
+    if (n == 0) return 0;
+    if (n == -1) continue;        // wait=true 理论上不返回 EAGAIN
+    return -2;
+  }
+}
+
+// zlib（RFC 1950）流式解压。返回解压后的字节；0 = 流正常结束；-2 = 数据损坏/截断。
+int docInflateRead(DocPipe *p, uint8_t *dst, size_t max) {
+  if (p->decDone) return 0;
+  size_t produced = 0;
+  while (produced < max) {
+    if (p->inPos >= p->inLen && !p->rawEof) {
+      const int n = bodyRead(*p->c, p->inBuf, sizeof(p->inBuf), true);
+      if (n > 0) {
+        p->inPos = 0;
+        p->inLen = (size_t)n;
+      } else if (n == 0) {
+        p->rawEof = true;
+        p->inPos = p->inLen = 0;
+      } else if (n == -1) {
+        continue;
+      } else {
+        return produced ? (int)produced : -2;
+      }
+    }
+    const mz_uint8 *inPtr = p->inBuf + p->inPos;
+    size_t inConsumed = p->inLen - p->inPos;
+    size_t outSpace = 32768 - p->ringPos;
+    const size_t want = max - produced;
+    if (outSpace > want) outSpace = want;
+    size_t outBytes = outSpace;
+    const tinfl_status st = tinfl_decompress(&p->dec, inPtr, &inConsumed,
+        p->ring, p->ring + p->ringPos, &outBytes,
+        TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_HAS_MORE_INPUT);
+    p->inPos += inConsumed;
+    if (outBytes) {
+      memcpy(dst + produced, p->ring + p->ringPos, outBytes);
+      produced += outBytes;
+      p->ringPos += outBytes;
+      if (p->ringPos >= 32768) p->ringPos -= 32768;
+    }
+    if (st == TINFL_STATUS_DONE) {
+      p->decDone = true;
+      break;
+    }
+    if (st == TINFL_STATUS_FAILED || st == TINFL_STATUS_BAD_PARAM ||
+        st == TINFL_STATUS_ADLER32_MISMATCH) {
+      FWLOGE("[ipp] deflate 解压失败（status=%d）\n", (int)st);
+      return produced ? (int)produced : -2;
+    }
+    if (st == TINFL_STATUS_NEEDS_MORE_INPUT) {
+      if (p->rawEof && p->inPos >= p->inLen) {
+        // 输入已耗尽但 zlib 流未结束：压缩数据被截断
+        FWLOGE("[ipp] deflate 数据被截断（已解压 %u B）\n", (unsigned)produced);
+        return produced ? (int)produced : -2;
+      }
+    }
+    // HAS_MORE_OUTPUT / NEEDS_MORE_INPUT：继续下一轮（必要时 refill）
+  }
+  if (produced) return (int)produced;
+  return p->decDone ? 0 : -2;
+}
+
+int docPipeSourceRead(DocPipe *p, uint8_t *dst, size_t max) {
+  if (p->deflate) return docInflateRead(p, dst, max);
+  return docRawRead(p, dst, max);
+}
+
+int docPipeXcodeRead(void *ctx, uint8_t *dst, size_t max) {
+  return docPipeSourceRead(static_cast<DocPipe *>(ctx), dst, max);
+}
+
+DocPipe *docPipeOpen(IppCtx *c) {
+  DocPipe *p = static_cast<DocPipe *>(calloc(1, sizeof(DocPipe)));
+  if (!p) return nullptr;
+  p->c = c;
+  p->deflate = (strcasecmp(c->compression, "deflate") == 0);
+  p->xcode = c->xcode;
+  if (p->deflate) {
+    p->ring = static_cast<uint8_t *>(
+        heap_caps_malloc(32768, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!p->ring) p->ring = static_cast<uint8_t *>(malloc(32768));
+    if (!p->ring) {
+      FWLOGE_LN("[ipp] deflate 字典环分配失败");
+      free(p);
+      return nullptr;
+    }
+    tinfl_init(&p->dec);
+  }
+  if (p->xcode) {
+    p->xc = new RasterXcode();
+    if (!p->xc) {
+      FWLOGE_LN("[ipp] 转码器分配失败");
+      docPipeClose(p);
+      return nullptr;
+    }
+    p->xc->begin(docPipeXcodeRead, p);
+  }
+  return p;
+}
+
+int docPipeJobRead(DocPipe *p, uint8_t *dst, size_t max) {
+  if (!p) return -2;
+  if (p->xcode && p->xc) {
+    const int n = p->xc->read(dst, max);
+    if (n < 0) {
+      if (!p->xcodeErrLogged) {
+        p->xcodeErrLogged = true;
+        FWLOGE("[ipp] 栅格转码失败：%s\n",
+               p->xc->errorText() ? p->xc->errorText() : "unknown");
+      }
+      return -2;
+    }
+    return n;
+  }
+  return docPipeSourceRead(p, dst, max);
+}
+
+// 逐字节读 IPP 属性区，直到 0x03。顺带抓 job-name / document-format / compression。
 // 所有读取都经过 rd8()，因此「单字节 30s 超时」不会退化成「每个字节都重开
 // 30s 计时器」——整个属性区有 30s 总预算，慢速滴灌的客户端会被直接断开。
 bool parseIppAttributes(IppCtx &c) {
@@ -384,7 +542,7 @@ bool parseIppAttributes(IppCtx &c) {
     static uint8_t value[512];
     const bool wantValue = (nameLen > 0) &&
         (!strcmp(attrName, "job-name") || !strcmp(attrName, "document-format") ||
-         !strcmp(attrName, "sides"));
+         !strcmp(attrName, "sides") || !strcmp(attrName, "compression"));
     uint16_t captured = 0;
     for (uint16_t i = 0; i < valLen; ++i) {
       uint8_t ch;
@@ -400,6 +558,8 @@ bool parseIppAttributes(IppCtx &c) {
         strlcpy(c.sides, (const char *)value, sizeof(c.sides));
         c.sidesDuplexReq = (strncmp(c.sides, "two-sided", 9) == 0);
         c.sidesPresent = true;
+      } else if (!strcmp(attrName, "compression")) {
+        strlcpy(c.compression, (const char *)value, sizeof(c.compression));
       } else {
         strlcpy(c.docFormat, (const char *)value, sizeof(c.docFormat));
       }
@@ -542,7 +702,8 @@ void fillPrinterAttrsImpl(IppBuilder &b, bool duplex) {
   if (firstFmt) b.strAttr(VT_MIME, "document-format-supported", "application/octet-stream");
   b.strAttr(VT_MIME, "document-format-default", printerIdDefaultFormat());
   b.strAttr(VT_KEYWORD, "pdl-override-supported", "attempted");
-  b.strAttr(VT_KEYWORD, "compression-supported", "none");
+  b.strAttr(VT_KEYWORD, "compression-supported", "deflate");
+  b.extraString(VT_KEYWORD, "none");
 
   // 彩色能力同样只在 Device ID 明确声明时才上报；默认按单色
   const bool color = printerIdSupportsColor();
@@ -697,7 +858,8 @@ void fillJobAttrs(IppBuilder &b, uint32_t reqId) {
   }
 }
 
-// 作业数据源：先吐出 PJL 双面作业头（如果有），再喂 IPP 文档区（0x03 之后）
+// 作业数据源：先吐出 PJL 双面作业头（如果有），再喂文档区（0x03 之后）。
+// 有管道（deflate 解压 / 栅格转码）时走管道；否则沿用原来的非阻塞 bodyRead。
 int ippDocumentRead(void *ctx, uint8_t *buf, size_t max) {
   IppCtx *c = static_cast<IppCtx *>(ctx);
   if (c->pjlSent < c->pjlLen) {
@@ -706,6 +868,11 @@ int ippDocumentRead(void *ctx, uint8_t *buf, size_t max) {
     memcpy(buf, c->pjlPrefix + c->pjlSent, n);
     c->pjlSent += n;
     return (int)n;
+  }
+  const bool needPipe = c->xcode || (strcasecmp(c->compression, "deflate") == 0);
+  if (needPipe) {
+    if (!c->pipe) return -2;      // 管道建立失败：宁可失败也不把压缩/栅格原始字节灌给打印机
+    return docPipeJobRead(c->pipe, buf, max);
   }
   return bodyRead(*c, buf, max, false);
 }
@@ -817,8 +984,25 @@ void ippJobTask(void *) {
     // 回执字段跨请求复用，每次作业前先复位，避免上一份的 aborted 状态漏下来
     setJobReply(false, 5, "none", "one-sided", s_jobCtx.sides);
 
-    const bool ok = netPrintRunJob(ippDocumentRead, &s_jobCtx, "IPP",
-                                   ippEarlyReply, &reply);
+    // 文档管道：deflate 解压 / URF-PWG 栅格转码。普通直通作业保持 pipe=nullptr。
+    s_jobCtx.pipe = nullptr;
+    DocPipe *pipe = docPipeOpen(&s_jobCtx);
+    s_jobCtx.pipe = pipe;
+    const bool needPipe = s_jobCtx.xcode || (strcasecmp(s_jobCtx.compression, "deflate") == 0);
+    bool ok = false;
+    if (needPipe && !pipe) {
+      // 内存不足：明确回临时错误，绝不把压缩/栅格原始字节灌给打印机
+      setJobReply(reply.substituted, 8, "aborted-by-system", "one-sided",
+                  reply.requested);
+      sendIpp(req.fd, req.version, IPP_ERR_TEMPORARY, req.requestId, fillJobAttrs,
+              "内存不足，无法建立文档处理管道");
+      close(req.fd);
+      continue;
+    }
+    ok = netPrintRunJob(ippDocumentRead, &s_jobCtx, "IPP",
+                        ippEarlyReply, &reply);
+    docPipeClose(pipe);
+    s_jobCtx.pipe = nullptr;
     // 只有「一个字节都没收」的路径才回错误；一旦开始送 USB 就不再回错误码，
     // 因为已送出的字节无法回滚，回错误会让打印队列重发整份文档。
     if (!reply.replied) {
@@ -866,6 +1050,32 @@ bool handlePrintJob(int fd, IppCtx &c) {
             "设备正忙，请稍后重试", "Retry-After: 30\r\n");
     return false;
   }
+
+  // 压缩：只承诺 deflate（zlib 流）；其它明确拒绝，避免把压缩字节当文档送出去。
+  if (strcasecmp(c.compression, "none") != 0 &&
+      strcasecmp(c.compression, "deflate") != 0) {
+    sendIpp(fd, c.version, IPP_ERR_COMPRESSION, c.requestId, nullptr,
+            "不支持的文档压缩方式（只支持 none / deflate）");
+    return false;
+  }
+
+  // 栅格格式路由：
+  //   原生支持 → 零转换直通（行为完全不变）；
+  //   不原生支持但设备吃 PCL5、且本机有转码器 → 板端逐行转成 PCL5 光栅；
+  //   两者都不行 → 回 0x040A，别把 URF/PWG 原始流塞给不认识它的打印机。
+  const bool fmtUrf = !strcasecmp(c.docFormat, "image/urf");
+  const bool fmtPwg = !strcasecmp(c.docFormat, "image/pwg-raster");
+  if (fmtUrf || fmtPwg) {
+    const bool native = fmtUrf ? printerIdNativeUrf() : printerIdNativePwg();
+    if (!native && !printerIdCanPclTranscode()) {
+      sendIpp(fd, c.version, IPP_ERR_DOC_FORMAT, c.requestId, nullptr,
+              "本机不支持该栅格格式");
+      return false;
+    }
+    if (printerIdCanPclTranscode() && (!native || cfgForceTranscode())) {
+      c.xcode = true;
+    }
+  }
   // 双面开关（自动/强制）关着、客户端却明确要双面：按 RFC 8011 回
   // successful-ok-ignored-or-substituted-attributes 并把 sides 列进
   // unsupported-attributes —— 让客户端看到「已降级」，而不是静默出单面纸。
@@ -896,10 +1106,11 @@ bool handlePrintJob(int fd, IppCtx &c) {
     c.pjlSent = 0;
   }
 
-  FWLOGD("[ipp] Print-Job '%s' fmt=%s sides=%s%s%s attrs=%u B\n",
+  FWLOGD("[ipp] Print-Job '%s' fmt=%s sides=%s%s%s%s attrs=%u B\n",
                 c.jobName, c.docFormat, c.sides,
                 substitute ? "（不支持双面，降级为 one-sided）" : "",
                 inject ? "（注入 PJL 双面作业头）" : "",
+                c.xcode ? "（板端转码→PCL5）" : "",
                 (unsigned)c.attrBytes);
 
   s_jobCtx = c;                 // 拷贝到静态实例：队列深度 1，不会互相踩

@@ -11,17 +11,24 @@ namespace {
 constexpr const char *NVS_NS      = NVS_NS_CFG;
 constexpr const char *NVS_MODE    = "duplex_mode";
 constexpr const char *NVS_PJL     = "pjl_duplex";
+constexpr const char *NVS_XCODE   = "force_xcode";
 constexpr const char *NVS_OLD     = "duplex";   // v1.3.x 的布尔开关，迁移用
 
 // 由 Web（loopTask）写、由 IPP / mDNS（其它任务）读，用 volatile 保证回内存取值。
 volatile int  s_mode = DUPLEX_DEFAULT_MODE;
 volatile bool s_pjl  = (PJL_DUPLEX_DEFAULT != 0);
+volatile bool s_xcode = false;
 volatile bool s_txtDirty = false;
 
 bool store(int key, int value) {
   Preferences p;
   if (!p.begin(NVS_NS, false)) return false;
-  const bool ok = (key == 0) ? p.putInt(NVS_MODE, value) : p.putBool(NVS_PJL, value != 0);
+  bool ok;
+  switch (key) {
+    case 0:  ok = p.putInt(NVS_MODE, value); break;
+    case 1:  ok = p.putBool(NVS_PJL, value != 0); break;
+    default: ok = p.putBool(NVS_XCODE, value != 0); break;
+  }
   p.end();
   return ok;
 }
@@ -79,6 +86,17 @@ void cfgSetPjlDuplexEnabled(bool on) {
   FWLOGI("[cfg] IPP sides → PJL 双面注入 %s\n", on ? "开启" : "关闭");
 }
 
+bool cfgForceTranscode() { return s_xcode; }
+
+void cfgSetForceTranscode(bool on) {
+  if (on == (bool)s_xcode) return;
+  s_xcode = on;
+  if (!store(2, on ? 1 : 0)) {
+    FWLOGE_LN("[cfg] 强制栅格转码写 NVS 失败");
+  }
+  FWLOGI("[cfg] 强制栅格转码（URF/PWG → PCL5）%s\n", on ? "开启" : "关闭");
+}
+
 void cfgBegin() {
   Preferences p;
   bool haveMode = false;
@@ -96,6 +114,7 @@ void cfgBegin() {
                     s_mode == DUPLEX_ON ? "强制开" : "强制关");
     }
     if (p.isKey(NVS_PJL)) s_pjl = p.getBool(NVS_PJL, true);
+    if (p.isKey(NVS_XCODE)) s_xcode = p.getBool(NVS_XCODE, false);
     p.end();
   }
   if (!haveMode) {

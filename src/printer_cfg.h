@@ -32,5 +32,10 @@ void        cfgSetPjlDuplexEnabled(bool on);
 // 单色机不报 SRGB24（否则客户端会送彩色数据，黑白机反而更大更慢）。
 void cfgUrfString(bool duplex, bool color, char *out, size_t cap);
 
+// 强制转码（测试/排错用）：即使打印机原生支持 URF/PWG，也强制走板端栅格转码。
+// 默认关；存在 NVS，网页/接口可切换。
+bool        cfgForceTranscode();
+void        cfgSetForceTranscode(bool on);
+
 void cfgBegin();      // 开机从 NVS 读取（必须在 wifiManagerBegin 之前）
 void cfgService();    // loop 里调用

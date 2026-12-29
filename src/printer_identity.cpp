@@ -27,6 +27,8 @@ struct Identity {
   bool guessed          = true;   // true = 没能从 Device ID 推导，用的是保守默认值
   bool duplex           = false;  // 自动双面单元
   bool pjl              = true;   // 能否收 PJL 作业控制指令
+  bool canXcode         = false;  // 板端 URF/PWG → PCL5 栅格转码能力（设备自报 PCL5 时）
+  bool nativePwg        = false;  // 设备本身吃 image/pwg-raster
   char dupEvidence[64]  = "未检测到双面能力";
 };
 
@@ -155,6 +157,8 @@ void buildPdl(const char *cmd, size_t cmdLen, bool deviceIdOk) {
   s_id.pdl[0] = '\0';
   s_id.urf = false;
   s_id.color = false;
+  s_id.canXcode = false;
+  s_id.nativePwg = false;
 
   if (!deviceIdOk || !cmd || !cmdLen) {
     // 读不到 Device ID：给一个保守集合，绝不谎报 URF / 彩色能力
@@ -173,6 +177,7 @@ void buildPdl(const char *cmd, size_t cmdLen, bool deviceIdOk) {
   // 先把 PDF 提到首位
   if (ciFind(tmp, "PDF")) appendMime(s_id.pdl, sizeof(s_id.pdl), "application/pdf");
 
+  bool pcl5 = false;
   // 按 CMD 里的顺序逐个映射
   char *save = nullptr;
   for (char *tok = strtok_r(tmp, ",;", &save); tok;
@@ -186,6 +191,12 @@ void buildPdl(const char *cmd, size_t cmdLen, bool deviceIdOk) {
     up[k] = '\0';
     if (!k) continue;
     if (strncmp(up, "URF", 3) == 0 || strncmp(up, "URP", 3) == 0) s_id.urf = true;
+    // 板端转码输出的是 PCL5 光栅命令（*r#S/*b#W）；只有自报 PCL5/PCL6 的设备才算
+    // 能消化。PCLXL-only 的机器不在此列（PCL5 命令不一定认）。
+    if (!strcmp(up, "PCL") || !strcmp(up, "PCL5") || !strcmp(up, "PCL5E") ||
+        !strcmp(up, "PCL5C") || !strcmp(up, "PCL6")) {
+      pcl5 = true;
+    }
     for (const auto &m : kCmdMap) {
       if (strncmp(up, m.key, strlen(m.key)) == 0) {
         appendMime(s_id.pdl, sizeof(s_id.pdl), m.mime);
@@ -215,6 +226,15 @@ void buildPdl(const char *cmd, size_t cmdLen, bool deviceIdOk) {
     strlcpy(s_id.pdl, "application/octet-stream", sizeof(s_id.pdl));
     s_id.guessed = true;
   } else {
+    // 原生语言里没有 URF/PWG、但设备吃 PCL5 时：板端转码兜底。
+    // 对外补报 image/pwg-raster + image/urf，让原本只能用原厂驱动的 PCL 激光机
+    // 也能出现在 AirPrint / Mopria 列表里（文档到了板端转成 PCL5 光栅再送 USB）。
+    s_id.nativePwg = (strstr(s_id.pdl, "image/pwg-raster") != nullptr);
+    s_id.canXcode = pcl5 && !printerIdIsSlowDevice();
+    if (s_id.canXcode) {
+      appendMime(s_id.pdl, sizeof(s_id.pdl), "image/pwg-raster");
+      appendMime(s_id.pdl, sizeof(s_id.pdl), "image/urf");
+    }
     strlcat(s_id.pdl, ",application/octet-stream", sizeof(s_id.pdl));
     s_id.guessed = false;
   }
@@ -394,7 +414,10 @@ const char *printerIdCommands()    { return s_id.commands; }
 const char *printerIdSerial()      { return s_id.serial; }
 const char *printerIdPdl()         { return s_id.pdl; }
 const char *printerIdDefaultFormat(){ return s_id.defaultFmt; }
-bool printerIdSupportsUrf()        { return s_id.urf; }
+bool printerIdSupportsUrf()        { return s_id.urf || s_id.canXcode; }  // 对外通告（含转码兜底）
+bool printerIdNativeUrf()          { return s_id.urf; }
+bool printerIdNativePwg()          { return s_id.nativePwg; }
+bool printerIdCanPclTranscode()    { return s_id.canXcode; }
 bool printerIdSupportsColor()      { return s_id.color; }
 bool printerIdGuessed()            { return s_id.guessed; }
 bool printerIdSupportsDuplex()     { return s_id.duplex; }

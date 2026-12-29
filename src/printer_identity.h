@@ -32,7 +32,10 @@ const char *printerIdCommands();       // CMD 原文
 const char *printerIdSerial();         // SN
 const char *printerIdPdl();            // 逗号分隔的 MIME 列表（按 CMD 推导）
 const char *printerIdDefaultFormat();  // pdl 的第一项
-bool        printerIdSupportsUrf();
+bool        printerIdSupportsUrf();      // 对外通告（原生 URF 或可板端转码到 PCL5）
+bool        printerIdNativeUrf();        // 设备本身吃 image/urf
+bool        printerIdNativePwg();        // 设备本身吃 image/pwg-raster
+bool        printerIdCanPclTranscode();  // 板端 URF/PWG → PCL5 栅格转码可用
 bool        printerIdSupportsColor();
 bool        printerIdGuessed();     // true = 没读到 Device ID，能力是推定值
 // 自动双面能力检测：1284 Device ID 的 CAP/CMD/DUPLEX 字段 + 型号后缀启发式

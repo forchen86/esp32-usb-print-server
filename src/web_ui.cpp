@@ -382,7 +382,8 @@ void handleStatus() {
   jAppend(o, ",\"duplex_detected\":%s", b2s(cfgDuplexDetected()));
   jAppend(o, ",\"duplex_evidence\":");
   jStr(o, cfgDuplexEvidence());
-  jAppend(o, ",\"pjl_duplex\":%s}", b2s(cfgPjlDuplexEnabled()));
+  jAppend(o, ",\"pjl_duplex\":%s", b2s(cfgPjlDuplexEnabled()));
+  jAppend(o, ",\"xcode\":%s}", b2s(cfgForceTranscode()));
 
   // 自动识别出来的打印机身份：型号、命令集、能力，全部来自 1284 Device ID
   jAppend(o, ",\"printer\":{\"ready\":%s", b2s(printerIdReady()));
@@ -540,6 +541,20 @@ void handleDuplex() {
   web.send(200, "application/json; charset=utf-8", out);
 }
 
+// 强制栅格转码开关（排错/对比用）：即使打印机原生支持 URF/PWG，也强制走板端转码。
+void handleXcode() {
+  noCache();
+  if (!web.hasArg("on")) {
+    web.send(400, "text/plain; charset=utf-8", "缺少 on");
+    return;
+  }
+  const String v = web.arg("on");
+  cfgSetForceTranscode(v == "1" || v == "true" || v == "on");
+  char out[64];
+  snprintf(out, sizeof(out), "{\"xcode\":%s}", b2s(cfgForceTranscode()));
+  web.send(200, "application/json; charset=utf-8", out);
+}
+
 void handleWifi() {
   noCache();
   if (rejectWhilePrinting()) return;
@@ -575,6 +590,7 @@ void webUiBegin() {
   web.on("/api/status", HTTP_GET, handleStatus);
   web.on("/api/wifi", HTTP_POST, handleWifi);
   web.on("/api/duplex", HTTP_POST, handleDuplex);
+  web.on("/api/xcode", HTTP_POST, handleXcode);
   // 卡死逃生口：中止当前作业并复位 busy，不必断电
   web.on("/api/abort", HTTP_POST, []() {
     noCache();
