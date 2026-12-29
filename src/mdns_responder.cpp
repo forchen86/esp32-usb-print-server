@@ -161,7 +161,7 @@ size_t buildTxt(uint8_t *out, size_t cap) {
     n += (size_t)l;
   };
   char urf[96];
-  cfgUrfString(duplex, urf, sizeof(urf));
+  cfgUrfString(duplex, printerIdSupportsColor(), urf, sizeof(urf));
   char product[128];
   snprintf(product, sizeof(product), "(%s)", printerIdModel());
   add("txtvers", "1");

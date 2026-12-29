@@ -208,9 +208,11 @@ void buildPdl(const char *cmd, size_t cmdLen, bool deviceIdOk) {
   }
 
   if (!s_id.pdl[0]) {
-    strlcpy(s_id.pdl,
-            "application/pdf,application/postscript,application/vnd.hp-PCL,"
-            "application/octet-stream", sizeof(s_id.pdl));
+    // CMD 里一个已知页式语言都没有（例如针式机的 XPP,XL / ESC/P 老串）。
+    // 绝不能在这里回退成 "PDF/PCL" —— 那等于对客户端谎报能力：
+    // AirPrint/IPP 会按 PDF 发来整份文档，针式机根本吃不下。
+    // 只留 octet-stream，让 IPP 客户端知道「只能送原始流」，RAW 9100 照旧可用。
+    strlcpy(s_id.pdl, "application/octet-stream", sizeof(s_id.pdl));
     s_id.guessed = true;
   } else {
     strlcat(s_id.pdl, ",application/octet-stream", sizeof(s_id.pdl));

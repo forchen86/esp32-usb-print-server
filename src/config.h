@@ -8,7 +8,7 @@
 // 日志分级（FWLOGD / FWLOGI / FWLOGE）——所有 .cpp 都包含本头文件，统一在此引入
 #include "log.h"
 
-#define FW_VERSION              "1.5.5"   // 双版本固件：release 去除观测点 / debug 全量日志
+#define FW_VERSION              "1.5.6"   // 双版本固件：release 去除观测点 / debug 全量日志
 #define FW_HOSTNAME             "printserver"   // mDNS: http://printserver.local
 
 // --- AP 直连热点（配网完成后自动关闭，掉线 3 分钟重开）----------------------

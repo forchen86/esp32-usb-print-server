@@ -28,8 +28,9 @@ void        cfgSetDuplexEnabled(bool on);  // 兼容旧接口 → DUPLEX_ON / DU
 bool        cfgPjlDuplexEnabled();
 void        cfgSetPjlDuplexEnabled(bool on);
 
-// AirPrint 的 URF 能力串。DM3 = 支持自动双面，DM1 = 仅单面；其余键固定。
-void cfgUrfString(bool duplex, char *out, size_t cap);
+// AirPrint 的 URF 能力串。DM3 = 支持自动双面，DM1 = 仅单面；
+// 单色机不报 SRGB24（否则客户端会送彩色数据，黑白机反而更大更慢）。
+void cfgUrfString(bool duplex, bool color, char *out, size_t cap);
 
 void cfgBegin();      // 开机从 NVS 读取（必须在 wifiManagerBegin 之前）
 void cfgService();    // loop 里调用

@@ -544,31 +544,45 @@ void fillPrinterAttrsImpl(IppBuilder &b, bool duplex) {
   b.strAttr(VT_KEYWORD, "pdl-override-supported", "attempted");
   b.strAttr(VT_KEYWORD, "compression-supported", "none");
 
+  // 彩色能力同样只在 Device ID 明确声明时才上报；默认按单色
+  const bool color = printerIdSupportsColor();
+
   // PWG Raster / URF 能力只在设备确实声明支持时上报，
   // 否则 AirPrint 会发出打印机根本不认识的 raster 数据。
+  // 分辨率只通告 300/600：把 1200 也列出来会让客户端整页往 1200dpi 渲染，
+  // 数据量翻 4 倍（IPD 不压缩），费 Wi-Fi 也费打印机解析时间。
   if (printerIdSupportsUrf()) {
     b.strAttr(VT_KEYWORD, "pwg-raster-document-sheet-back", "normal");
     if (duplex) {                 // 背面套印方式只在有双面时才成立
       b.extraString(VT_KEYWORD, "rotated");
       b.extraString(VT_KEYWORD, "flipped");
     }
+    // 单色机只报 sgray_8：报 srgb_8 会让客户端送彩色，字节数翻几倍；
+    // sgray_16 对 8bit 激光引擎没有意义，只会让客户端多传一倍数据。
     b.strAttr(VT_KEYWORD, "pwg-raster-document-type-supported", "sgray_8");
-    b.extraString(VT_KEYWORD, "srgb_8");
-    b.extraString(VT_KEYWORD, "sgray_16");
+    if (color) b.extraString(VT_KEYWORD, "srgb_8");
     b.strAttr(VT_KEYWORD, "pwg-raster-document-resolution-supported", "300dpi");
     b.extraString(VT_KEYWORD, "600dpi");
-    b.extraString(VT_KEYWORD, "1200dpi");
     char urf[96];
-    cfgUrfString(duplex, urf, sizeof(urf));
+    cfgUrfString(duplex, color, urf, sizeof(urf));
     b.strAttr(VT_KEYWORD, "urf-supported", urf);
   }
 
-  // 彩色能力同样只在 Device ID 明确声明时才上报；默认按单色
-  const bool color = printerIdSupportsColor();
   b.boolAttr("color-supported", color);
-  b.strAttr(VT_KEYWORD, "print-color-mode-supported", color ? "color" : "monochrome");
-  b.extraString(VT_KEYWORD, color ? "monochrome" : "auto-monochrome");
-  b.strAttr(VT_KEYWORD, "print-color-mode-default", color ? "auto" : "monochrome");
+  // IPP Everywhere 里 monochrome = 8bit 灰度、bi-level = 1bit 黑白。
+  // 黑白激光只吃 1bit，把 bi-level 放在第一位并设为默认，客户端才会按
+  // 1bpp 栅格化（比 8bit 灰度小 8 倍），这也是 PDF 走 IPP 慢的主因之一。
+  if (color) {
+    b.strAttr(VT_KEYWORD, "print-color-mode-supported", "color");
+    b.extraString(VT_KEYWORD, "monochrome");
+    b.extraString(VT_KEYWORD, "auto");
+    b.strAttr(VT_KEYWORD, "print-color-mode-default", "auto");
+  } else {
+    b.strAttr(VT_KEYWORD, "print-color-mode-supported", "bi-level");
+    b.extraString(VT_KEYWORD, "monochrome");
+    b.extraString(VT_KEYWORD, "auto");
+    b.strAttr(VT_KEYWORD, "print-color-mode-default", "bi-level");
+  }
   // 双面：由 Web 开关决定是否对外声明。关着只报 one-sided —— 客户端根本不会
   // 出现「双面」选项，也就不存在「选了双面却出单面纸」的静默降级。
   // 开着则把默认值也设成双面长边（用户打开这个开关，意思就是要默认双面）。
@@ -589,7 +603,6 @@ void fillPrinterAttrsImpl(IppBuilder &b, bool duplex) {
   b.resolutionAttr("printer-resolution-default", 600);
   b.resolutionAttr("printer-resolution-supported", 300);
   b.resolutionAttr("", 600);
-  b.resolutionAttr("", 1200);
   b.enumAttr("print-quality-supported", 3);
   b.enumAttr("", 4);
   b.enumAttr("", 5);

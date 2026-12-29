@@ -45,11 +45,11 @@ bool cfgPjlDuplexEnabled() {
   return s_pjl && printerIdSupportsPjl();
 }
 
-void cfgUrfString(bool duplex, char *out, size_t cap) {
+void cfgUrfString(bool duplex, bool color, char *out, size_t cap) {
   if (!out || cap < 8) return;
   snprintf(out, cap,
-           "CP1,FN3,IS1-4-8-13,MT1-3-4-5-8-11,OB10,PQ0-4,RS300-600,SRGB24,V1.4,W8,%s",
-           duplex ? "DM3" : "DM1");
+           "CP1,FN3,IS1-4-8-13,MT1-3-4-5-8-11,OB10,PQ0-4,RS300-600,%sW8,%s",
+           color ? "SRGB24," : "", duplex ? "DM3" : "DM1");
 }
 
 void cfgSetDuplexMode(int mode) {
