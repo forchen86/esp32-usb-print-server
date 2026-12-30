@@ -368,11 +368,12 @@ int RasterXcode::read(uint8_t *out, size_t max) {
     }
     if (errText_) return written ? (int)written : -1;
     if (state_ == ST_DONE) return written ? (int)written : 0;
+    const uint8_t before = state_;
     step();
-    if (outPos_ >= outLen_ && !errText_ && state_ != ST_DONE) {
-      // step 理论上要么产字节要么改状态；这里防死循环
+    if (outPos_ >= outLen_ && !errText_ && state_ != ST_DONE && state_ == before) {
+      // 同一状态下 step 既没产出字节也没改状态，才是真的卡住；
+      // 从 DECODE 刚切到 EMIT 时状态已变、只是下一步才开始产字节，不算。
       if (state_ == ST_PAGE_INIT || state_ == ST_ROW_EMIT || state_ == ST_PAGE_END) {
-        // 这些状态在缓冲为空时应直接产字节；若没产出说明内部异常
         fail("转码状态机无进展");
       }
     }

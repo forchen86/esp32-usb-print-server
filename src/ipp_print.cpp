@@ -355,7 +355,8 @@ struct DocPipe {
   tinfl_decompressor dec;
   bool decDone = false;
   uint8_t *ring = nullptr;      // 32KB 字典环（tinfl 环绕写）
-  size_t ringPos = 0;
+  size_t ringPos = 0;           // 下一次 tinfl 写入位置
+  size_t pendPos = 0, pendLen = 0;  // 已解出但尚未交给调用者的字节（在 ring 里）
   uint8_t inBuf[1024];          // 压缩字节暂存
   size_t inPos = 0, inLen = 0;
   bool rawEof = false;
@@ -382,10 +383,25 @@ int docRawRead(DocPipe *p, uint8_t *dst, size_t max) {
 }
 
 // zlib（RFC 1950）流式解压。返回解压后的字节；0 = 流正常结束；-2 = 数据损坏/截断。
+//
+// 关键：tinfl 在环形模式下用 `(out_next - out_start) + *pOut_buf_size` 推导字典掩码，
+// 必须传「到环尾的完整空间」(32768 - ringPos)，不能只传调用者这次要的字节数，
+// 否则掩码会变成小块（例如 512），LZ 回溯距离超过它就直接 FAILED。
+// tinfl 一次可能吐出远多于调用者 max 的数据，先把多余部分留在 ring 里
+// （pendPos/pendLen），下次调用再交付。
 int docInflateRead(DocPipe *p, uint8_t *dst, size_t max) {
+  if (p->pendLen) {
+    size_t take = p->pendLen;
+    if (take > max) take = max;
+    memcpy(dst, p->ring + p->pendPos, take);
+    p->pendPos += take;
+    p->pendLen -= take;
+    if (p->pendLen == 0) p->pendPos = 0;
+    return (int)take;
+  }
   if (p->decDone) return 0;
-  size_t produced = 0;
-  while (produced < max) {
+
+  for (;;) {
     if (p->inPos >= p->inLen && !p->rawEof) {
       const int n = bodyRead(*p->c, p->inBuf, sizeof(p->inBuf), true);
       if (n > 0) {
@@ -397,45 +413,53 @@ int docInflateRead(DocPipe *p, uint8_t *dst, size_t max) {
       } else if (n == -1) {
         continue;
       } else {
-        return produced ? (int)produced : -2;
+        return -2;
       }
     }
     const mz_uint8 *inPtr = p->inBuf + p->inPos;
     size_t inConsumed = p->inLen - p->inPos;
-    size_t outSpace = 32768 - p->ringPos;
-    const size_t want = max - produced;
-    if (outSpace > want) outSpace = want;
-    size_t outBytes = outSpace;
+    const size_t oldPos = p->ringPos;
+    size_t outBytes = 32768 - oldPos;       // 传满到环尾，保证字典掩码=0x7FFF
     const tinfl_status st = tinfl_decompress(&p->dec, inPtr, &inConsumed,
-        p->ring, p->ring + p->ringPos, &outBytes,
+        p->ring, p->ring + oldPos, &outBytes,
         TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_HAS_MORE_INPUT);
     p->inPos += inConsumed;
-    if (outBytes) {
-      memcpy(dst + produced, p->ring + p->ringPos, outBytes);
-      produced += outBytes;
-      p->ringPos += outBytes;
-      if (p->ringPos >= 32768) p->ringPos -= 32768;
+    if (outBytes > 0) {
+      size_t take = outBytes;
+      if (take > max) take = max;
+      memcpy(dst, p->ring + oldPos, take);
+      if (take < outBytes) {
+        p->pendPos = oldPos + take;
+        p->pendLen = outBytes - take;
+      }
+      p->ringPos = oldPos + outBytes;
+      if (p->ringPos >= 32768) p->ringPos = 0;
+      if (st == TINFL_STATUS_DONE) p->decDone = true;
+      else if (st == TINFL_STATUS_FAILED || st == TINFL_STATUS_BAD_PARAM ||
+               st == TINFL_STATUS_ADLER32_MISMATCH) {
+        FWLOGE("[ipp] deflate 解压失败（status=%d）\n", (int)st);
+        return -2;
+      }
+      return (int)take;
     }
     if (st == TINFL_STATUS_DONE) {
       p->decDone = true;
-      break;
+      return 0;
     }
     if (st == TINFL_STATUS_FAILED || st == TINFL_STATUS_BAD_PARAM ||
         st == TINFL_STATUS_ADLER32_MISMATCH) {
       FWLOGE("[ipp] deflate 解压失败（status=%d）\n", (int)st);
-      return produced ? (int)produced : -2;
+      return -2;
     }
     if (st == TINFL_STATUS_NEEDS_MORE_INPUT) {
       if (p->rawEof && p->inPos >= p->inLen) {
         // 输入已耗尽但 zlib 流未结束：压缩数据被截断
-        FWLOGE("[ipp] deflate 数据被截断（已解压 %u B）\n", (unsigned)produced);
-        return produced ? (int)produced : -2;
+        FWLOGE_LN("[ipp] deflate 数据被截断");
+        return -2;
       }
     }
-    // HAS_MORE_OUTPUT / NEEDS_MORE_INPUT：继续下一轮（必要时 refill）
+    // NEEDS_MORE_INPUT（会去 refill）/ HAS_MORE_OUTPUT：继续循环
   }
-  if (produced) return (int)produced;
-  return p->decDone ? 0 : -2;
 }
 
 int docPipeSourceRead(DocPipe *p, uint8_t *dst, size_t max) {
